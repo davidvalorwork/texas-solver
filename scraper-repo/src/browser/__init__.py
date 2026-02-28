@@ -3,6 +3,10 @@ import time
 import sys
 import asyncio
 import subprocess
+
+# Suppress Node deprecation warnings from Playwright
+os.environ["NODE_OPTIONS"] = "--no-deprecation"
+
 from playwright.sync_api import sync_playwright
 
 class Browser:
@@ -44,7 +48,6 @@ class Browser:
         if self.headless:
             args.append("--headless=new")
         
-        print(f"[BROWSER] Lanzando Chrome independiente (Perfil: {profile_name}) en puerto {self.port}...")
         subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         time.sleep(3) # Un poco más de tiempo para que cargue el perfil
 
@@ -59,14 +62,10 @@ class Browser:
 
         # Intentar conectar al puerto 9222. Si falla, lanzamos Chrome.
         try:
-            print(f"[BROWSER] Intentando conectar a Chrome en localhost:{self.port}...")
             self.browser = self.playwright.chromium.connect_over_cdp(f"http://localhost:{self.port}")
-            print("✅ Conectado a instancia existente.")
         except Exception:
-            print("❌ No hay instancia activa. Iniciando nueva...")
             self._launch_chrome_cmd(profile_path)
             self.browser = self.playwright.chromium.connect_over_cdp(f"http://localhost:{self.port}")
-            print("✅ Conectado a nueva instancia.")
 
         # Obtener el contexto y la página
         self.context = self.browser.contexts[0]
@@ -82,4 +81,3 @@ class Browser:
         # Solo detenemos la conexión de Playwright para que el siguiente hilo pueda conectar.
         if self.playwright:
             self.playwright.stop()
-            print("[BROWSER] Conexión de Playwright liberada (Chrome sigue abierto).")

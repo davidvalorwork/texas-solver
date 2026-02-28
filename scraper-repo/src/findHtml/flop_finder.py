@@ -12,17 +12,13 @@ def get_flop(page):
     """
     try:
         selector = ".r-table-cards.max-cards-5 .card-holder .r-card"
-        print(f"[DEBUG-FLOP] Buscando mesa con selector: '{selector}' en {getattr(page, 'url', 'Unknown URL')[:80]}...")
         
         cards = page.query_selector_all(selector)
         
         if not cards:
-            print("[DEBUG-FLOP] No se encontraron cartas. Esperando 1s...")
-            page.wait_for_timeout(1000)
-            cards = page.query_selector_all(selector)
+            # Eliminamos el sleep de 1s que trababa el loop cuando no hay flop
+            return []
             
-        print(f"[DEBUG-FLOP] Se encontraron {len(cards)} cartas en la mesa.")
-
         # Extraer backgrounds de las cartas encontradas
         backgrounds = extract_background_strings(cards)
 
@@ -39,9 +35,7 @@ def get_flop(page):
         
         # Filtrar 'Unknown'
         translated_names = [name for name in translated_names if name != "Unknown"]
-        print(f"[DEBUG-FLOP] Mesa detectada: {translated_names}")
 
         return translated_names
     except Exception as e:
-        print(f"[ERROR-FLOP] Error buscando mesa: {e}")
         return []

@@ -37,8 +37,7 @@ def extract_background_strings(cards):
         if bg not in seen:
             unique_backgrounds.append(bg)
             seen.add(bg)
-            
-    print(f"Total de backgrounds únicos encontrados: {len(unique_backgrounds)}")
+
     return unique_backgrounds
 
 def extract_url_from_style(style):

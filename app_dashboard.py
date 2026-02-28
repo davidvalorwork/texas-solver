@@ -3,6 +3,7 @@ import os
 import sys
 import time
 from datetime import datetime
+import pandas as pd
 
 # --- CONFIGURACIÓN DE RUTAS ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -12,199 +13,206 @@ sys.path.append(SCRAPER_DIR)
 
 from src import Browser
 from src.findHtml.flop_finder import get_flop
-from src.findHtml.poker_finder import process_players_in_chunks
+from src.findHtml.poker_finder import process_players_in_chunks, get_bets
 from core.database import PokerDB
 
 # --- CONSTANTES ---
 CAPTURE_DIR = os.path.join(BASE_DIR, "debug_captures")
-SCAN_INTERVAL = 3  # Segundos entre escaneos en modo continuo
+SCAN_INTERVAL = 2  # Segundos entre escaneos para que sea fluido
 
-# --- INICIALIZACIÓN DE STREAMLIT ---
-st.set_page_config(page_title="Texas Poker Debugger", layout="wide", page_icon="🃏")
+# --- CONFIGURACIÓN UI ---
+st.set_page_config(page_title="Texas Live Scraper", layout="wide", page_icon="🎴")
 
 def init_session_state():
-    """Inicializa las variables de estado si no existen."""
-    defaults = {
-        'logs': [],
-        'last_board': [],
-        'last_players': [],
-        'scanning_active': False,
-        'frame_count': 0
-    }
-    for key, val in defaults.items():
-        if key not in st.session_state:
-            st.session_state[key] = val
-
-def add_log(msg):
-    """Añade un mensaje al historial con timestamp."""
-    timestamp = datetime.now().strftime("%H:%M:%S")
-    st.session_state['logs'].insert(0, f"[{timestamp}] {msg}")
+    if 'last_board' not in st.session_state: st.session_state['last_board'] = []
+    if 'last_players' not in st.session_state: st.session_state['last_players'] = []
+    if 'last_bets' not in st.session_state: st.session_state['last_bets'] = {}
+    if 'scanning_active' not in st.session_state: st.session_state['scanning_active'] = False
+    if 'last_update' not in st.session_state: st.session_state['last_update'] = "Nunca"
 
 @st.cache_resource
-def get_db():
+def get_poker_db():
     return PokerDB()
 
-# --- LÓGICA DE ESCANEO Y DEBUG ---
+# --- MAIN APP ---
 
-def dump_all_frames_to_html(page, label):
-    """Genera un archivo HTML único con el contenido de todos los iframes detectados."""
-    if not os.path.exists(CAPTURE_DIR):
-        os.makedirs(CAPTURE_DIR)
-        
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    filename = f"{timestamp}_FULL_DEBUG_{label}.html"
-    filepath = os.path.join(CAPTURE_DIR, filename)
+def get_card_url(card_str):
+    if not card_str: return None
     
-    # Construcción del HTML de debug
-    html_parts = [
-        "<html><head><style>",
-        "body { font-family: sans-serif; background: #f0f2f6; padding: 20px; }",
-        ".frame-box { border: 5px solid #ff4b4b; margin-bottom: 50px; background: white; border-radius: 10px; overflow: hidden; }",
-        ".frame-header { background: #ff4b4b; color: white; padding: 10px 20px; }",
-        ".frame-content { padding: 20px; overflow-x: auto; }",
-        "</style></head><body>",
-        f"<h1>🚨 DEBUG DUMP: {label} ({timestamp})</h1>",
-        f"<p>Frames detectados: {len(page.frames)}</p><hr>"
-    ]
-    
-    for i, frame in enumerate(page.frames):
+    # Soporte para el formato mapeado de la web (ej. "12.0" para As de tréboles)
+    if '.' in card_str:
         try:
-            content = frame.evaluate("() => document.documentElement.outerHTML")
-            html_parts.append(f"""
-                <div class="frame-box">
-                    <div class="frame-header">
-                        <h2>FRAME #{i}</h2>
-                        <small><b>URL:</b> {frame.url}</small>
-                    </div>
-                    <div class="frame-content">{content}</div>
-                </div>
-            """)
-        except Exception as e:
-            html_parts.append(f"<div class='frame-box' style='border-color:gray;'><h3>Error en Frame #{i}: {e}</h3></div>")
+            r_idx, s_idx = map(int, card_str.split('.'))
+            rank_map = ['2','3','4','5','6','7','8','9','10','jack','queen','king','ace']
+            suit_map = ['clubs', 'diamonds', 'hearts', 'spades']
             
-    html_parts.append("</body></html>")
-    
-    try:
-        with open(filepath, "w", encoding="utf-8") as f:
-            f.write("".join(html_parts))
-        return filename
-    except Exception as e:
-        print(f"Error al guardar debug: {e}")
-        return None
+            if 0 <= r_idx < len(rank_map) and 0 <= s_idx < len(suit_map):
+                rn = rank_map[r_idx]
+                sn = suit_map[s_idx]
+                return f"https://raw.githubusercontent.com/hayeah/playing-cards-assets/master/png/{rn}_of_{sn}.png"
+        except:
+            pass
 
-def scan_poker_data(page):
-    """Busca cartas y jugadores en todos los frames disponibles."""
-    board = []
-    players = []
-    
-    # 1. Buscar cartas (recorriendo todos los frames)
-    for frame in page.frames:
-        found_cards = get_flop(frame)
-        if found_cards:
-            board = found_cards
-            break
-            
-    # 2. Buscar jugadores (la función ya maneja su propia lógica de frames)
-    players = process_players_in_chunks(page)
-    
-    return board, players
+    if len(card_str) != 2: return None
+    ranks = {'2':'2','3':'3','4':'4','5':'5','6':'6','7':'7','8':'8','9':'9','T':'10','J':'jack','Q':'queen','K':'king','A':'ace'}
+    suits = {'h':'hearts','d':'diamonds','c':'clubs','s':'spades'}
+    rn = ranks.get(card_str[0].upper(), card_str[0])
+    sn = suits.get(card_str[1].lower(), card_str[1])
+    return f"https://raw.githubusercontent.com/hayeah/playing-cards-assets/master/png/{rn}_of_{sn}.png"
 
-# --- INTERFAZ DE USUARIO (UI) ---
+def get_card_img_html(card_str):
+    url = get_card_url(card_str)
+    if url:
+        return f'<img src="{url}" height="60" style="margin-right:2px; vertical-align:middle;">'
+    return card_str
+
+# --- MAIN APP ---
 
 def main():
     init_session_state()
-    db = get_db()
+    db = get_poker_db()
     
-    st.title("🃏 Texas Poker Multi-Frame Debugger")
+    st.title("🎴 Texas Live Scraper & Debugger")
     
-    # --- BARRA LATERAL (CONTROLES) ---
+    # --- BARRA LATERAL ---
     with st.sidebar:
         st.header("🎮 Controles")
-        
-        # Botón de Escaneo Continuo
         if not st.session_state['scanning_active']:
-            if st.button("▶️ Iniciar Escaneo Continuo", type="primary", use_container_width=True):
+            if st.button("▶️ INICIAR ESCANEO EN VIVO", type="primary", use_container_width=True):
                 st.session_state['scanning_active'] = True
-                add_log("🚀 Escaneo automático activado.")
                 st.rerun()
         else:
-            if st.button("🛑 Detener Escaneo", type="secondary", use_container_width=True):
+            if st.button("🛑 DETENER ESCANEO", type="secondary", use_container_width=True):
                 st.session_state['scanning_active'] = False
-                add_log("🛑 Escaneo automático detenido.")
                 st.rerun()
         
-        st.divider()
+        st.info(f"Última actualización: {st.session_state['last_update']}")
+
+    # --- ZONA DE VISUALIZACIÓN ---
+    col_mesa = st.container()
+    
+    with col_mesa:
+        st.subheader("🟢 Datos Capturados")
         
-        # Acciones de Debug
-        if st.button("📸 Volcado HTML Total", use_container_width=True):
-            with st.spinner("Generando volcado..."):
-                # Necesitamos acceso a 'page' aquí, así que lo manejamos en el loop principal
-                st.session_state['trigger_dump'] = True
+        # 1. Mostrar Cartas de la Mesa
+        board = st.session_state['last_board']
+        if board:
+            board_imgs = "".join([get_card_img_html(c) for c in board])
+            st.markdown(f'<div style="padding: 1rem; border-radius: 0.5rem; background-color: #d1e7dd; color: #0f5132; margin-bottom: 1rem;"><strong>MESA:</strong><br>{board_imgs}</div>', unsafe_allow_html=True)
+        else:
+            st.info("Mesa vacía o no detectada.")
+            
+        # 2. Mostrar Jugadores y Montos
+        players = st.session_state['last_players']
+        bets = st.session_state['last_bets']
+        
+        if players:
+            display_data = []
+            for p in players:
+                seat = p.get('seat')
+                bet = bets.get(seat, "0")
+                status = p.get('status', 'Active')
+                
+                # Make status visually distinct matching the requested behavior
+                if status == "Fold":
+                    status_display = "❌ Fold"
+                else:
+                    status_display = "✅ " + status
+                    
+                cards = p.get('cards', [])
+                c1_url = get_card_url(cards[0]) if len(cards) > 0 else None
+                c2_url = get_card_url(cards[1]) if len(cards) > 1 else None
 
-        if st.button("🗑️ Limpiar Historial", use_container_width=True):
-            st.session_state['logs'] = []
-            st.rerun()
+                name = p.get('name')
+                metrics = db.get_player_metrics(name) if name else {"vpip": 0, "pfr": 0, "af": 0, "hands": 0}
+                
+                display_data.append({
+                    "Asiento": int(seat) if seat and seat.isdigit() else 99,
+                    "Jugador": name,
+                    "Estado": status_display,
+                    "VPIP%": metrics["vpip"],
+                    "PFR%": metrics["pfr"],
+                    "AF": metrics["af"],
+                    "Manos": metrics["hands"],
+                    "Carta 1": c1_url,
+                    "Carta 2": c2_url,
+                    "Stack": p.get('cash'),
+                    "Apuesta": bet
+                })
+            
+            df = pd.DataFrame(display_data)
+            
+            # Orden personalizado: 6, 0, 1, 2, 3, 4, 5
+            # Mapeamos los asientos a un orden numérico para el sort
+            custom_order = {6: 0, 0: 1, 1: 2, 2: 3, 3: 4, 4: 5, 5: 6}
+            df['sort_order'] = df['Asiento'].map(lambda x: custom_order.get(x, 100))
+            
+            df = df.sort_values('sort_order').drop('sort_order', axis=1)
+            # Volver a string para la UI
+            df["Asiento"] = df["Asiento"].apply(lambda x: str(x) if x != 99 else "N/A")
+            
+            st.dataframe(
+                df, 
+                hide_index=True,
+                column_config={
+                    "VPIP%": st.column_config.NumberColumn("VPIP%", help="Voluntarily Put in Pot: % de veces que pone dinero voluntariamente pre-flop."),
+                    "PFR%": st.column_config.NumberColumn("PFR%", help="Pre-Flop Raise: Frecuencia con la que sube la apuesta antes del flop."),
+                    "AF": st.column_config.NumberColumn("AF", help="Aggression Factor (0 a 10): 0 es nada agresivo (solo hace calls), 10 es hiper-agresivo (todo lo que hace son raises post-flop)."),
+                    "Manos": st.column_config.NumberColumn("Manos", help="Cantidad total de manos registradas para este jugador."),
+                    "Carta 1": st.column_config.ImageColumn("Carta 1", help="Primera carta"),
+                    "Carta 2": st.column_config.ImageColumn("Carta 2", help="Segunda carta")
+                }
+            )
+        else:
+            st.caption("Buscando jugadores...")
 
-    # --- NAVEGADOR Y LÓGICA PRINCIPAL ---
+
+    # --- LÓGICA DE ESCANEO ---
     with Browser(headless=False) as page:
-        st.session_state['frame_count'] = len(page.frames)
-        
-        # Manejar triggers manuales
-        if st.session_state.get('trigger_dump'):
-            fname = dump_all_frames_to_html(page, "MANUAL")
-            if fname: add_log(f"📸 Debug guardado: {fname}")
-            st.session_state['trigger_dump'] = False
-
-        # Bucle de escaneo (automático o manual implícito)
+        # Bucle de Escaneo Automático
         if st.session_state['scanning_active']:
-            with st.spinner("Escaneando mesa..."):
-                board, players = scan_poker_data(page)
+            # 1. Escaneo de datos
+            new_board = []
+            for frame in page.frames:
+                res = get_flop(frame)
+                if res:
+                    new_board = res
+                    break
+            
+            new_players = process_players_in_chunks(page)
+            new_bets = get_bets(page)
+            
+            # Detectar nueva mano: si antes había cartas en flop y ahora no
+            if len(st.session_state['last_board']) > 0 and len(new_board) == 0:
+                st.session_state['current_hand_id'] = int(time.time())
+            elif 'current_hand_id' not in st.session_state:
+                st.session_state['current_hand_id'] = int(time.time())
                 
-                # Detectar cambios significativos para auto-debug
-                if board != st.session_state['last_board']:
-                    add_log(f"🔄 Mesa cambió: {st.session_state['last_board']} -> {board}")
-                    dump_all_frames_to_html(page, f"AUTO_CHANGE_{len(board)}cards")
-                    st.session_state['last_board'] = board
-                
-                st.session_state['last_players'] = players
-                
-                # Actualizar DB
-                for p in players:
+            hand_id = st.session_state['current_hand_id']
+
+            # 2. Detectar cambios
+            if new_board != st.session_state['last_board']:
+                st.session_state['last_board'] = new_board
+
+            st.session_state['last_players'] = new_players
+            st.session_state['last_bets'] = new_bets
+            st.session_state['last_update'] = datetime.now().strftime("%H:%M:%S")
+            
+            # 3. Guardar en DB
+            saved_to_db = False
+            if new_players:
+                db.save_snapshot(hand_id, new_board, new_players, new_bets)
+                saved_to_db = True
+
+            for p in new_players:
+                if p.get('name'):
                     db.upsert_player(p['name'])
+            
+            if saved_to_db:
+                st.toast("✅ Estado de la partida guardado en MongoDB")
             
             time.sleep(SCAN_INTERVAL)
             st.rerun()
-
-        # --- VISUALIZACIÓN DE RESULTADOS ---
-        col_main, col_side = st.columns([1, 1])
-        
-        with col_main:
-            st.subheader("📋 Estado de la Mesa")
-            
-            # Mostrar Cartas
-            if st.session_state['last_board']:
-                st.success(f"**Cartas Detectadas:** {' | '.join(st.session_state['last_board'])}")
-            else:
-                st.info("Esperando detección de cartas...")
-            
-            # Mostrar Jugadores
-            st.write("**Jugadores:**")
-            if st.session_state['last_players']:
-                for p in st.session_state['last_players']:
-                    st.code(f"{p['name']}: {p['cash']}")
-            else:
-                st.caption("No se detectan jugadores en este ciclo.")
-
-            st.divider()
-            st.write(f"**Frames activos en el navegador:** {st.session_state['frame_count']}")
-            with st.expander("Ver URLs de los frames"):
-                for i, f in enumerate(page.frames):
-                    st.text(f"#{i}: {f.url}")
-
-        with col_side:
-            st.subheader("📝 Historial de Eventos")
-            for log in st.session_state['logs'][:20]:
-                st.text(log)
 
 if __name__ == "__main__":
     main()
