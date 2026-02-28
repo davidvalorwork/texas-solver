@@ -1,0 +1,7 @@
+python-dotenv
+beautifulsoup4
+treys
+psutil
+requests
+pymongo
+playwright
