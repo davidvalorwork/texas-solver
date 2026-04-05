@@ -4,6 +4,7 @@ import sys
 import time
 from datetime import datetime
 import pandas as pd
+import pygame
 
 # --- CONFIGURACIÓN DE RUTAS ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -15,10 +16,36 @@ from src import Browser
 from src.findHtml.flop_finder import get_flop
 from src.findHtml.poker_finder import process_players_in_chunks, get_bets
 from core.database import PokerDB
+from core.bridge import PokerBridge
+import re
 
 # --- CONSTANTES ---
 CAPTURE_DIR = os.path.join(BASE_DIR, "debug_captures")
 SCAN_INTERVAL = 2  # Segundos entre escaneos para que sea fluido
+
+# --- TEST DE AUDIO ---
+def test_audio():
+    """Prueba los 3 sonidos al iniciar (solo una vez)."""
+    if st.session_state.get('audio_tested', False):
+        return
+    
+    st.session_state['audio_tested'] = True
+    
+    try:
+        pygame.mixer.init()
+        assets_dir = os.path.join(SCRAPER_DIR, "src", "assets")
+        test_files = ["fold.mp3", "raise.mp3", "pay.mp3"]
+        
+        for f in test_files:
+            fpath = os.path.join(assets_dir, f)
+            if os.path.exists(fpath):
+                pygame.mixer.music.load(fpath)
+                pygame.mixer.music.play()
+                time.sleep(0.4)
+                
+        print("[AUDIO] Test completado")
+    except Exception as e:
+        print(f"[AUDIO] Error en test: {e}")
 
 # --- CONFIGURACIÓN UI ---
 st.set_page_config(page_title="Texas Live Scraper", layout="wide", page_icon="🎴")
@@ -29,6 +56,39 @@ def init_session_state():
     if 'last_bets' not in st.session_state: st.session_state['last_bets'] = {}
     if 'scanning_active' not in st.session_state: st.session_state['scanning_active'] = False
     if 'last_update' not in st.session_state: st.session_state['last_update'] = "Nunca"
+    if 'last_advice_played' not in st.session_state: st.session_state['last_advice_played'] = None
+    if 'stable_since' not in st.session_state: st.session_state['stable_since'] = time.time()
+    if 'last_stable_hash' not in st.session_state: st.session_state['last_stable_hash'] = ""
+    if 'last_solver_run_state' not in st.session_state: st.session_state['last_solver_run_state'] = ""
+    if 'pygame_ready' not in st.session_state: st.session_state['pygame_ready'] = False
+
+def play_advice_audio(advice):
+    """Reproduce audio usando pygame."""
+    audio_file = ""
+    advice_lower = advice.lower()
+    
+    if "fold" in advice_lower:
+        audio_file = "fold.mp3"
+    elif "raise" in advice_lower or "bet" in advice_lower or "allin" in advice_lower:
+        audio_file = "raise.mp3"
+    elif "call" in advice_lower or "check" in advice_lower or "pay" in advice_lower:
+        audio_file = "pay.mp3"
+        
+    if audio_file:
+        file_path = os.path.join(SCRAPER_DIR, "src", "assets", audio_file)
+        if os.path.exists(file_path):
+            try:
+                if not st.session_state.get('pygame_ready', False):
+                    pygame.mixer.init()
+                    st.session_state['pygame_ready'] = True
+                
+                if pygame.mixer.music.get_busy():
+                    pygame.mixer.music.stop()
+                
+                pygame.mixer.music.load(file_path)
+                pygame.mixer.music.play()
+            except Exception as e:
+                print(f"[AUDIO] Error reproduciendo: {e}")
 
 @st.cache_resource
 def get_poker_db():
@@ -70,6 +130,7 @@ def get_card_img_html(card_str):
 
 def main():
     init_session_state()
+    test_audio()
     db = get_poker_db()
     
     st.title("🎴 Texas Live Scraper & Debugger")
@@ -210,6 +271,65 @@ def main():
             
             if saved_to_db:
                 st.toast("✅ Estado de la partida guardado en MongoDB")
+                
+            # --- Evaluar GTO para mi mano ---
+            hero_player = next((p for p in new_players if len(p.get('cards', [])) == 2 and p.get('status') != 'Fold'), None)
+            
+            if hero_player:
+                hero_seat = hero_player.get('seat')
+                hero_cards = hero_player['cards']
+                hero_cash_str = hero_player.get('cash', '1000')
+                hero_base_cash = float(re.sub(r'[^\d.]', '', hero_cash_str) or 1000)
+                
+                active_players = len([p for p in new_players if p.get('status') != 'Fold' and p.get('cash')])
+                
+                hero_bet_str = new_bets.get(hero_seat, '0') if hero_seat else '0'
+                hero_bet = float(re.sub(r'[^\d.]', '', hero_bet_str) or 0)
+                
+                opp_bet = 0
+                total_pot = 0
+                for seat, bstr in new_bets.items():
+                    val = float(re.sub(r'[^\d.]', '', bstr) or 0)
+                    total_pot += val
+                    if seat != hero_seat and val > opp_bet:
+                        opp_bet = val
+                
+                if total_pot == 0: total_pot = 10
+                
+                current_state_hash = f"{hero_cards}_{new_board}_{hero_bet}_{opp_bet}_{active_players}_{total_pot}"
+                
+                if current_state_hash != st.session_state['last_stable_hash']:
+                    st.session_state['last_stable_hash'] = current_state_hash
+                    st.session_state['stable_since'] = time.time()
+                
+                time_stable = time.time() - st.session_state['stable_since']
+                
+                if time_stable >= 3.0:
+                    if st.session_state['last_solver_run_state'] != current_state_hash:
+                        bridge = PokerBridge()
+                        st.toast(f"⏳ Evaluando {hero_cards} (Pot: {total_pot}, Call: {max(0, opp_bet - hero_bet)}) contra {active_players-1} villano/s", icon="🤖")
+                        
+                        res = bridge.solve(
+                            hand=hero_cards, 
+                            board=new_board, 
+                            pot=total_pot, 
+                            stack=hero_base_cash, 
+                            hero_bet=hero_bet, 
+                            opp_bet=opp_bet, 
+                            active_players=active_players
+                        )
+                        
+                        st.session_state['last_solver_run_state'] = current_state_hash
+                        
+                        if res.get("success"):
+                            advice = res['advice']
+                            desc = f"Consejo GTO ({res['process_time']:.2f}s) | Jugadores: {active_players} | A pagar: {max(0, opp_bet - hero_bet)} -> Acción: {advice}"
+                            st.toast(f"✅ {desc}", icon="🤖")
+                            print(f"👉 {desc}")
+                            
+                            play_advice_audio(advice)
+                        else:
+                            print(f"👉 EV falló: {res.get('error')}")
             
             time.sleep(SCAN_INTERVAL)
             st.rerun()
